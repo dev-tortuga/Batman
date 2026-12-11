@@ -1,2 +1,20 @@
-#환경설정 파일 제외
+# Secrets & Python env
 .env
+venv/
+__pycache__/
+*.py[cod]
+*.tmp
+
+# Runtime data & deploy backups
+data/
+backups/
+*.bak
+*.bak_*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Private server docs
+docs/OPERATIONS.md
