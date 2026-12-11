@@ -1,3 +1,5 @@
+"""Daily Blue Archive bot avatar, banner, and custom status rotation via SchaleDB."""
+
 import asyncio
 import datetime
 import io
@@ -60,6 +62,7 @@ def select_weighted_student(
     for idx, sid in enumerate(window):
         recent_ago[int(sid)] = total_hist - idx
 
+    # Apply quadratic weight decay over HISTORY_WINDOW so recent picks stay rare without permanent exclusion
     weights: list[float] = []
     for s in candidates:
         sid = int(s["Id"])
@@ -138,6 +141,7 @@ class AvatarStateStore:
         return {}
 
     def save(self) -> None:
+        """Atomically persist avatar rotation state to disk."""
         os.makedirs(self.base_dir, exist_ok=True)
         tmp_path = f"{self.state_path}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -151,6 +155,7 @@ class AvatarStateStore:
         return os.path.join(self.temp_dir, fname)
 
     def cleanup_old_temp_files(self, keep_filenames: Iterable[str]) -> None:
+        """Remove cached avatar/banner files no longer referenced by current state."""
         if not os.path.isdir(self.temp_dir):
             return
         keep_set = set(keep_filenames)
@@ -180,6 +185,7 @@ class DailyAvatarCog(commands.Cog):
             self.daily_rotation.cancel()
 
     async def fetch_students(self, session: aiohttp.ClientSession) -> list[dict]:
+        """Fetch student metadata list from SchaleDB."""
         async with session.get(STUDENTS_JSON_URL, timeout=aiohttp.ClientTimeout(total=15)) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"학생 목록 조회 실패 (HTTP {resp.status})")
@@ -191,6 +197,7 @@ class DailyAvatarCog(commands.Cog):
         raise RuntimeError("예상치 못한 학생 데이터 형식입니다.")
 
     async def rotate_avatar(self, source: str = "schedule") -> dict:
+        """Pick a weighted student, update Discord avatar/banner/presence, and persist state."""
         async with self._lock:
             recent_history = [int(x) for x in (self.store.data.get("recent_history") or [])]
             if not recent_history and self.store.data.get("student_id") is not None:
@@ -272,6 +279,7 @@ class DailyAvatarCog(commands.Cog):
                     await self.bot.user.edit(avatar=avatar_png)
                 await self.bot.change_presence(activity=discord.CustomActivity(name=ssr_text))
             except Exception:
+                # Roll back newly written temp files if Discord API update fails
                 if new_avatar_file != prev_avatar_file and os.path.exists(new_avatar_path):
                     try:
                         os.remove(new_avatar_path)
@@ -313,7 +321,9 @@ class DailyAvatarCog(commands.Cog):
 
     @tasks.loop(time=datetime.time(hour=0, minute=0, tzinfo=KST))
     async def daily_rotation(self) -> None:
+        """Run automatic rotation once per day at 00:00 KST."""
         today_kst = datetime.datetime.now(KST).strftime("%Y-%m-%d")
+        # Guard against duplicate rotation on same-day bot restarts
         if self.store.data.get("last_scheduled_date") == today_kst:
             return
         try:
@@ -327,6 +337,7 @@ class DailyAvatarCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
+        """Restore saved custom status and start the daily KST scheduler once."""
         if self._ready_initialized:
             return
         self._ready_initialized = True
@@ -342,6 +353,7 @@ class DailyAvatarCog(commands.Cog):
             self.daily_rotation.start()
 
     def _build_avatar_embed(self, state: dict, title: str) -> tuple[discord.Embed, list[discord.File]]:
+        """Build an embed with attached local avatar/banner thumbnails."""
         name = state.get("student_name", "알 수 없음")
         ssr = state.get("character_ssr_new", "-")
         updated_at = state.get("updated_at", "-")

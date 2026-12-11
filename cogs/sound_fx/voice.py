@@ -1,3 +1,5 @@
+"""Guild voice connection manager: zombie VoiceClient cleanup, auto-join/leave, and PCM playback."""
+
 import asyncio
 from typing import Callable, Optional
 
@@ -50,7 +52,9 @@ class VoiceManager:
             task.cancel()
 
     async def connect_or_move(self, channel: discord.VoiceChannel) -> discord.VoiceClient:
+        """Connect to a voice channel or move an existing client, cleaning up stale sessions."""
         guild = channel.guild
+        # Serialize connect/move/play per guild to prevent overlapping VoiceClient races
         lock = self.get_voice_lock(guild.id)
         async with lock:
             self.cancel_leave_timer(guild.id)
@@ -60,6 +64,7 @@ class VoiceManager:
                     if vc.channel and vc.channel.id != channel.id:
                         await vc.move_to(channel)
                     return vc
+                # Force-disconnect zombie VoiceClient (object present but socket dropped)
                 print(
                     f"[SoundFX] Cleaning up stale VoiceClient before connecting in {guild.name} ({guild.id})",
                     flush=True,
@@ -81,6 +86,7 @@ class VoiceManager:
                 raise
 
     async def disconnect_guild(self, guild: discord.Guild) -> bool:
+        """Cancel pending voice timers and forcefully disconnect from the guild voice channel."""
         lock = self.get_voice_lock(guild.id)
         async with lock:
             self.cancel_join_timer(guild.id)
@@ -96,9 +102,11 @@ class VoiceManager:
             return False
 
     async def handle_bot_voice_drop(self, guild: discord.Guild) -> None:
+        """Clean up mixer state and any lingering VoiceClient after an unexpected voice drop."""
         self.cancel_leave_timer(guild.id)
         self._mixers.pop(guild.id, None)
         lock = self.get_voice_lock(guild.id)
+        # Skip cleanup when another connect/move holds the guild lock
         if not lock.locked():
             vc = guild.voice_client
             if vc is not None and not vc.is_connected():
@@ -108,6 +116,7 @@ class VoiceManager:
                     print(f"[SoundFX] Cleanup after voice drop error in {guild.id}: {e}", flush=True)
 
     def find_auto_join_channel(self, guild: discord.Guild, min_users: int) -> Optional[discord.VoiceChannel]:
+        """Return the most populated joinable voice channel meeting min_users."""
         best_channel = None
         best_count = 0
         for vc_channel in guild.voice_channels:
@@ -120,6 +129,7 @@ class VoiceManager:
         return best_channel
 
     def schedule_auto_join(self, guild: discord.Guild, delay: float = 2.0) -> None:
+        """Debounce and schedule auto-joining a qualifying voice channel."""
         if guild.id in self._join_tasks and not self._join_tasks[guild.id].done():
             return
 
@@ -149,6 +159,7 @@ class VoiceManager:
         self._join_tasks[guild.id] = asyncio.create_task(_runner())
 
     def schedule_auto_leave(self, guild: discord.Guild) -> None:
+        """Schedule disconnecting after leave_delay_sec if the voice channel stays empty."""
         if guild.id in self._leave_tasks and not self._leave_tasks[guild.id].done():
             return
 
@@ -172,6 +183,7 @@ class VoiceManager:
         self._leave_tasks[guild.id] = asyncio.create_task(_runner())
 
     async def evaluate_guild_voice(self, guild: discord.Guild) -> None:
+        """Re-evaluate auto-join or auto-leave state after a voice state change."""
         cfg = self.store.get_guild(guild.id)
         vc = guild.voice_client
         if vc and vc.is_connected() and vc.channel:
@@ -192,6 +204,7 @@ class VoiceManager:
         pcm_bytes: bytes,
         track_vol_getter: Callable[[], Optional[float]],
     ) -> None:
+        """Overlay PCM audio onto the active guild mixer or start a new playback stream."""
         try:
             self.ensure_opus_loaded()
         except Exception as e:
@@ -203,6 +216,7 @@ class VoiceManager:
             vc = guild.voice_client
             if not vc or not vc.is_connected():
                 return
+            # Append to the running mixer for overlapping SFX; otherwise start a fresh mixer
             mixer = self._mixers.get(guild.id)
             if mixer is not None and vc.is_playing():
                 if mixer.try_add_track(pcm_bytes, track_vol_getter):

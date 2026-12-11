@@ -1,3 +1,5 @@
+"""Bounded LRU PCM cache, overlapping PCM mixer, and ffmpeg 2-pass loudnorm converter."""
+
 import asyncio
 import audioop
 from collections import OrderedDict
@@ -29,12 +31,14 @@ class PCMCache:
         self._lock = threading.Lock()
 
     def get(self, file_path: str) -> bytes:
+        """Return cached PCM bytes or read from disk and insert into the LRU cache."""
         with self._lock:
             cached = self._cache.get(file_path)
             if cached is not None:
                 self._cache.move_to_end(file_path)
                 return cached
 
+        # Perform disk I/O outside _lock so concurrent cache hits are not blocked
         with open(file_path, "rb") as f:
             data = f.read()
 
@@ -51,6 +55,7 @@ class PCMCache:
         return data
 
     async def async_get(self, file_path: str) -> bytes:
+        """Async wrapper around get(), offloading disk reads to a worker thread."""
         with self._lock:
             cached = self._cache.get(file_path)
             if cached is not None:
@@ -59,6 +64,7 @@ class PCMCache:
         return await asyncio.to_thread(self.get, file_path)
 
     def invalidate(self, file_path: str) -> None:
+        """Evict a specific PCM file from the cache if present."""
         with self._lock:
             existing = self._cache.pop(file_path, None)
             if existing is not None:
@@ -79,15 +85,18 @@ class PCMMixerSource(discord.AudioSource):
         pcm_bytes: bytes,
         get_track_volume: Optional[Callable[[], Optional[float]]] = None,
     ) -> bool:
+        """Queue a PCM track into the active mixer, evicting the oldest if at capacity."""
         with self._lock:
             if self._finished:
                 return False
+            # Drop the oldest active track when exceeding MAX_CONCURRENT_TRACKS
             if len(self._tracks) >= MAX_CONCURRENT_TRACKS:
                 self._tracks.pop(0)
             self._tracks.append([pcm_bytes, 0, get_track_volume])
             return True
 
     def read(self) -> bytes:
+        """Return the next 20ms mixed stereo PCM frame, or b'' once all tracks end."""
         with self._lock:
             if not self._tracks:
                 self._finished = True
@@ -99,6 +108,7 @@ class PCMMixerSource(discord.AudioSource):
                 data, offset, get_track_vol = track
                 chunk = data[offset : offset + FRAME_BYTES]
                 if chunk:
+                    # Pad final partial frame with silence to match Discord's 20ms FRAME_BYTES
                     if len(chunk) < FRAME_BYTES:
                         chunk = chunk + (b"\x00" * (FRAME_BYTES - len(chunk)))
                     chunks.append((chunk, get_track_vol))
@@ -115,11 +125,13 @@ class PCMMixerSource(discord.AudioSource):
         global_vol = max(0.0, min(2.0, float(self._get_volume())))
         mixed = b"\x00" * FRAME_BYTES
         for chunk, get_track_vol in chunks:
+            # Per-track volume override takes precedence over the guild global volume
             override_vol = get_track_vol() if get_track_vol is not None else None
             if override_vol is not None:
                 eff_vol = max(0.0, min(2.0, float(override_vol)))
             else:
                 eff_vol = global_vol
+            # 16-bit signed little-endian PCM uses sample width=2 bytes
             if eff_vol != 1.0:
                 chunk = audioop.mul(chunk, 2, eff_vol)
             mixed = audioop.add(mixed, chunk, 2)
@@ -130,6 +142,7 @@ class PCMMixerSource(discord.AudioSource):
 
 
 def _parse_loudnorm_stats(stderr_text: str) -> Optional[dict]:
+    """Extract ffmpeg pass-1 loudnorm JSON measurements from stderr."""
     matches = LOUDNORM_JSON_RE.findall(stderr_text)
     if not matches:
         return None
@@ -148,6 +161,7 @@ def _parse_loudnorm_stats(stderr_text: str) -> Optional[dict]:
 
 
 async def _run_ffmpeg(args: list[str], timeout: float = 30.0) -> tuple[int, str]:
+    """Execute ffmpeg with a hard timeout and return (returncode, stderr_text)."""
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg",
         *args,
@@ -176,6 +190,7 @@ async def convert_and_normalize_to_pcm(
             tf.write(raw_bytes)
             tmp_in_path = tf.name
 
+        # Pass 1: measure source loudness for linear 2-pass normalization
         pass1_args = [
             "-hide_banner",
             "-nostats",
@@ -205,6 +220,7 @@ async def convert_and_normalize_to_pcm(
         else:
             af_filter = "loudnorm=I=-16:TP=-1.5:LRA=11"
 
+        # Pass 2: apply linear loudnorm using measured stats (or 1-pass fallback)
         pass2_args = [
             "-hide_banner",
             "-y",
@@ -223,6 +239,7 @@ async def convert_and_normalize_to_pcm(
             out_pcm_path,
         ]
         rc2, stderr2 = await _run_ffmpeg(pass2_args)
+        # Retry with dynamic 1-pass loudnorm if 2-pass linear normalization fails
         if rc2 != 0 and stats is not None:
             fallback_args = [
                 "-hide_banner",
@@ -253,6 +270,7 @@ async def convert_and_normalize_to_pcm(
                 os.remove(out_pcm_path)
             raise RuntimeError("유효한 오디오 스트림이 포함되어 있지 않습니다.")
 
+        # Duration in seconds: 48000 Hz * 2 channels * 2 bytes/sample = 48000 * 4 bytes/sec
         return round(size_bytes / (48000 * 4), 2)
     finally:
         if tmp_in_path and os.path.exists(tmp_in_path):

@@ -1,3 +1,5 @@
+"""Entry point for the Discord bot: loads feature cogs and runs the client."""
+
 import os
 
 import discord
@@ -17,6 +19,8 @@ DISCORD_BOT_API_KEY = os.getenv("DISCORD_BOT_API_KEY")
 
 
 class MyBot(commands.Bot):
+    """Discord Bot client configured with required gateway intents."""
+
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
@@ -25,6 +29,7 @@ class MyBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
+        """Register feature cogs and sync slash commands with Discord."""
         await self.add_cog(SpycheckCog(self, assets_dir=ASSETS_DIR))
         await self.add_cog(SoundFXCog(self, store=SoundConfigStore(DATA_DIR)))
         await self.add_cog(DailyAvatarCog(self, store=AvatarStateStore(DATA_DIR)))

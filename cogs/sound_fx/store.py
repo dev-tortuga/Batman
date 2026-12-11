@@ -1,3 +1,5 @@
+"""Thread-safe per-guild JSON storage for SoundFX settings, custom sounds, and triggers."""
+
 import asyncio
 import hashlib
 import json
@@ -28,6 +30,7 @@ SETTINGS_FIELDS = (
 
 
 def _atomic_write_json(path: str, payload: dict) -> None:
+    """Write JSON via a temp file and os.replace to prevent partial writes."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp_path = f"{path}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
@@ -87,6 +90,7 @@ class SoundConfigStore:
         return os.path.join("sounds", f"{sound_id}.pcm")
 
     def resolve_sound_path(self, guild_id: int | str, rel_path: str) -> str:
+        """Resolve a stored relative PCM path against the guild directory (with legacy fallback)."""
         if os.path.isabs(rel_path):
             return rel_path
         guild_candidate = os.path.join(self.guild_dir(guild_id), rel_path)
@@ -112,6 +116,7 @@ class SoundConfigStore:
         }
 
     def _migrate_legacy_if_needed(self) -> None:
+        """One-time migration from legacy monolithic sound_config.json to per-guild files."""
         if not os.path.exists(self.legacy_config_path):
             return
 
@@ -200,6 +205,7 @@ class SoundConfigStore:
         )
 
     def _load_guild_from_disk(self, guild_key: str) -> dict:
+        """Load guild JSON files and prune orphan custom triggers."""
         gdir = self.guild_dir(guild_key)
         settings = self._default_settings(_read_json_dict(os.path.join(gdir, "settings.json")))
         sounds = _read_json_dict(os.path.join(gdir, "sounds.json"))
@@ -237,6 +243,7 @@ class SoundConfigStore:
                 self._cache[entry] = self._load_guild_from_disk(entry)
 
     def get_guild(self, guild_id: int) -> dict:
+        """Return cached guild config, loading from disk or initializing defaults on demand."""
         key = str(guild_id)
         cfg = self._cache.get(key)
         if cfg is None:
@@ -252,6 +259,7 @@ class SoundConfigStore:
         return cfg
 
     def sync_guild_name(self, guild_id: int, guild_name: str) -> bool:
+        """Update stored guild_name in settings.json when changed."""
         cfg = self.get_guild(guild_id)
         if guild_name and cfg.get("guild_name") != guild_name:
             cfg["guild_name"] = guild_name
@@ -332,11 +340,13 @@ class SoundConfigStore:
             if base_name.lower() in existing_by_lower:
                 ex_sid, ex_meta = existing_by_lower[base_name.lower()]
                 ex_path = self.resolve_sound_path(dst_guild_id, ex_meta["file"])
+                # Reuse existing sound entry when name and SHA-256 audio bytes match
                 if os.path.exists(ex_path):
                     with open(ex_path, "rb") as ef:
                         if hashlib.sha256(ef.read()).hexdigest() == src_hash:
                             return ex_sid, ex_meta["name"]
 
+                # Disambiguate colliding sound names with _2, _3, ... within MAX_SOUND_NAME_LEN
                 idx = 2
                 while True:
                     suffix = f"_{idx}"
@@ -356,6 +366,7 @@ class SoundConfigStore:
         dst_pcm_path = self.resolve_sound_path(dst_guild_id, rel_path)
         os.makedirs(os.path.dirname(dst_pcm_path), exist_ok=True)
 
+        # Prefer hardlink to avoid duplicating PCM data; fall back to copy across filesystems
         try:
             os.link(src_pcm_path, dst_pcm_path)
         except OSError:

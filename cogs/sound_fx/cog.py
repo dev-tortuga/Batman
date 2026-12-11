@@ -1,3 +1,5 @@
+"""SoundFX Discord Cog: voice listeners, emoji/sticker trigger dispatch, and slash commands."""
+
 import asyncio
 import os
 import time
@@ -69,9 +71,11 @@ class SoundFXCog(commands.Cog):
         self._default_sb_cache: Optional[tuple[float, list[discord.SoundboardDefaultSound]]] = None
         self._initial_scan_done = False
 
+    # --- Soundboard Cache & Playback Helpers ---
     async def _get_guild_soundboard_sounds(
         self, guild: discord.Guild, force: bool = False
     ) -> list[discord.SoundboardSound]:
+        """Fetch guild soundboard sounds with a 60s TTL cache."""
         now = time.monotonic()
         cached = self._guild_sb_cache.get(guild.id)
         if not force and cached and (now - cached[0]) < 60.0:
@@ -85,6 +89,7 @@ class SoundFXCog(commands.Cog):
             return cached[1] if cached else []
 
     async def _get_default_soundboard_sounds(self, force: bool = False) -> list[discord.SoundboardDefaultSound]:
+        """Fetch Discord default soundboard sounds with a 300s TTL cache."""
         now = time.monotonic()
         if not force and self._default_sb_cache and (now - self._default_sb_cache[0]) < 300.0:
             return self._default_sb_cache[1]
@@ -164,6 +169,7 @@ class SoundFXCog(commands.Cog):
         return None
 
     async def _play_trigger(self, guild: discord.Guild, vc: discord.VoiceClient, trigger_entry: dict) -> None:
+        """Dispatch a matched trigger to Discord native soundboard API or custom PCM mixer."""
         sound_type = trigger_entry.get("sound_type")
         if sound_type == "native":
             sound_id = str(trigger_entry["sound_id"])
@@ -302,6 +308,7 @@ class SoundFXCog(commands.Cog):
 
     # --- Display & Autocomplete Helpers ---
     def _resolve_trigger_display(self, tkey: str, entry: dict) -> str:
+        """Format a trigger key for display, preferring live bot-cached emoji/sticker names."""
         if tkey.startswith("custom_emoji:"):
             try:
                 eid = int(tkey.split(":", 1)[1])
@@ -328,6 +335,7 @@ class SoundFXCog(commands.Cog):
         default_sb_map: dict[str, str],
         current_guild_id: int,
     ) -> str:
+        """Resolve the current display name for a trigger's target custom or native sound."""
         sound_type = entry.get("sound_type")
         sid = str(entry.get("sound_id", ""))
         if sound_type == "custom":
@@ -571,8 +579,10 @@ class SoundFXCog(commands.Cog):
                 break
         return choices
 
+    # --- Custom Emoji Copy Helpers ---
     @staticmethod
     def _check_bot_emoji_create_ready(dst_guild: discord.Guild, animated: bool) -> None:
+        """Verify bot expression permissions and remaining emoji slots in dst_guild."""
         me = dst_guild.me
         perms = me.guild_permissions if me else None
         if perms is None or not (perms.create_expressions or perms.manage_expressions):
@@ -594,6 +604,7 @@ class SoundFXCog(commands.Cog):
         custom_name: Optional[str] = None,
         requested_by: Optional[discord.abc.User] = None,
     ) -> discord.Emoji:
+        """Download an emoji (cached or via Discord CDN) and register it in dst_guild."""
         cached = self.bot.get_emoji(emoji_id)
         if cached is not None:
             animated = cached.animated
@@ -603,6 +614,7 @@ class SoundFXCog(commands.Cog):
         self._check_bot_emoji_create_ready(dst_guild, animated)
         target_name = validate_emoji_name(custom_name) if custom_name is not None else sanitize_emoji_name(default_name)
 
+        # Fall back to Discord CDN when the source emoji is from a guild not in bot cache
         if cached is not None:
             try:
                 image_bytes = await cached.read()
@@ -640,7 +652,7 @@ class SoundFXCog(commands.Cog):
         except discord.HTTPException as e:
             raise ValueError(f"이모지 등록에 실패했습니다: `{e}`")
 
-    # --- Slash Commands (17) ---
+    # --- Voice & Channel Control Commands ---
     @app_commands.command(name="입장", description="봇을 현재 접속 중인 음성 채널로 입장시킵니다.")
     @app_commands.guild_only()
     async def cmd_join(self, interaction: discord.Interaction):
@@ -745,6 +757,7 @@ class SoundFXCog(commands.Cog):
         lines = [f"• <#{cid}>" for cid in allowed]
         await interaction.response.send_message("📡 **감지 중인 채팅방 목록**\n" + "\n".join(lines), ephemeral=True)
 
+    # --- Volume, Cooldown & Sound Management Commands ---
     @app_commands.command(name="볼륨", description="커스텀 사운드의 글로벌 볼륨 또는 특정 사운드의 개별 볼륨(덮어쓰기)을 설정합니다.")
     @app_commands.describe(
         퍼센트="재생 볼륨 퍼센트 (0~200%, 사운드 지정 후 생략 시 글로벌 볼륨 따르기로 초기화)",
@@ -959,6 +972,7 @@ class SoundFXCog(commands.Cog):
         for msg in messages:
             await interaction.followup.send(msg, ephemeral=True)
 
+    # --- Trigger & Cross-Guild Import Commands ---
     @app_commands.command(name="이모지트리거등록", description="단독 이모지 1개와 재생할 사운드를 연결합니다.")
     @app_commands.describe(이모지="등록할 단독 이모지 1개", 사운드="재생할 사운드")
     @app_commands.autocomplete(사운드=_ac_all_sounds)

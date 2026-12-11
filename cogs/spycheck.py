@@ -1,3 +1,5 @@
+"""Spycheck voice-channel party game cog, session state machine, and result card renderer."""
+
 import asyncio
 import colorsys
 import io
@@ -30,6 +32,7 @@ EMOJI_STRIP_RE = re.compile(
 
 
 def strip_emojis(text: Optional[str]) -> str:
+    """Remove Unicode emojis so Pillow renders text cleanly with NanumGothic."""
     if not text:
         return ""
     return EMOJI_STRIP_RE.sub("", text).strip()
@@ -41,6 +44,7 @@ async def create_result_image(
     round_num: Optional[int] = None,
     question: Optional[str] = None,
 ) -> io.BytesIO:
+    """Render a 2-column PNG card summarizing the round's question and player answers."""
     width = 800
     num_players = len(answers_data)
     card_width = 355
@@ -66,6 +70,7 @@ async def create_result_image(
 
     measure_draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
 
+    # Character-by-character wrapping handles Korean text without spaces
     def wrap_text_ko(text: str, font_obj, max_w: int) -> list[str]:
         lines = []
         current_line = ""
@@ -111,6 +116,7 @@ async def create_result_image(
     for idx, line in enumerate(wrapped_lines):
         draw.text((45, 58 + idx * question_line_height), line, font=question_font, fill=(185, 187, 190))
 
+    # Circular alpha mask used to crop player avatars
     mask = Image.new("L", (50, 50), 0)
     mask_draw = ImageDraw.Draw(mask)
     mask_draw.ellipse((0, 0, 50, 50), fill=255)
@@ -158,6 +164,7 @@ async def create_result_image(
                 except Exception as e:
                     print(f"[Spycheck] Failed to load avatar for {clean_name}: {e}", flush=True)
 
+            # Fall back to a deterministic HSV initial badge when avatar fetch fails
             if not avatar_loaded:
                 color_hue = hash(clean_name) % 360
                 r, g, b = colorsys.hsv_to_rgb(color_hue / 360.0, 0.6, 0.7)
@@ -208,6 +215,8 @@ async def create_result_image(
 
 
 class AnswerView(discord.ui.View):
+    """DM button view allowing a player to pick one answer per round."""
+
     def __init__(self, options, player, callback, timeout=15):
         super().__init__(timeout=timeout)
         self.options = options
@@ -240,6 +249,8 @@ class AnswerView(discord.ui.View):
 
 
 class GameSession:
+    """State machine driving a 3-round Spycheck match (DMs, mute control, voting, elimination)."""
+
     def __init__(self, guild_id, interaction, players, all_questions, assets_dir, recent_questions=None):
         self.guild_id = guild_id
         self.interaction = interaction
@@ -252,6 +263,7 @@ class GameSession:
         self.task = None
 
     async def mute_all(self, members, mute_state: bool):
+        """Server-mute or unmute members, ignoring missing permissions."""
         for m in members:
             try:
                 await m.edit(mute=mute_state)
@@ -263,9 +275,11 @@ class GameSession:
                 print(f"[Spycheck] Unknown error muting/unmuting {m.display_name}: {e}", flush=True)
 
     async def cleanup(self):
+        """Restore voice unmute state for all players when the game ends or cancels."""
         await self.mute_all(self.players, False)
 
     async def run(self):
+        """Execute up to 3 rounds of questions, result cards, debate, and elimination votes."""
         try:
             for round_num in range(1, 4):
                 await asyncio.sleep(2)
@@ -279,6 +293,7 @@ class GameSession:
                 chosen = random.choice(available_questions)
                 self.recent_questions.append(chosen["question"])
 
+                # Keep a rolling 70% question-history window to avoid repeats across consecutive rounds
                 max_history = int(len(self.all_questions) * 0.7)
                 if len(self.recent_questions) > max_history:
                     self.recent_questions.pop(0)
@@ -304,6 +319,7 @@ class GameSession:
                     if len(answers) == len(self.alive_players):
                         answered_event.set()
 
+                # Mute players and send prompts via DM; fall back to random answers if DMs are blocked
                 await self.mute_all(self.players, True)
 
                 end_time = int(time.time() + 25)
@@ -372,6 +388,8 @@ class GameSession:
                         all_voted_event.set()
 
                 class VoteView(discord.ui.View):
+                    """Channel voting buttons for alive players to accuse a suspect or skip."""
+
                     def __init__(self, vote_players, vote_callback, timeout):
                         super().__init__(timeout=timeout)
                         self.alive_players = vote_players
@@ -429,6 +447,7 @@ class GameSession:
                     "**토론 및 투표 시작!** (전원 투표 시 즉시 종료)", view=v_view
                 )
 
+                # Poll countdown every 2s normally, accelerating to 1s updates during the final 10s
                 current_debate_time = DEBATE_TIME
                 while current_debate_time > 0:
                     if all_voted_event.is_set():
@@ -489,6 +508,7 @@ class GameSession:
                                 f"**{eliminated_member.display_name}**님은 선량한 시민이었습니다."
                             )
                             self.alive_players.remove(eliminated_member)
+                            # Spy wins early if <= 2 survivors remain before the final round
                             if round_num < 3 and len(self.alive_players) <= 2:
                                 await self.mute_all(self.players, False)
                                 await self.interaction.channel.send(
@@ -511,6 +531,8 @@ class GameSession:
 
 
 class DummyPlayer:
+    """Mock player used by /시뮬레이션 to exercise the game loop without real DMs/voice."""
+
     def __init__(self, id, name):
         self.id = id
         self.display_name = name
@@ -535,6 +557,7 @@ class SpycheckCog(commands.Cog):
         self.all_questions = self._load_questions()
 
     def _load_questions(self) -> list[dict]:
+        """Flatten categorized question entries from assets/questions.json."""
         questions_path = os.path.join(self.assets_dir, "questions.json")
         with open(questions_path, "r", encoding="utf-8") as f:
             json_data = json.load(f)

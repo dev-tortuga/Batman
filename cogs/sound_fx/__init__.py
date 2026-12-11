@@ -1,3 +1,5 @@
+"""Public exports for the SoundFX cog package."""
+
 from .audio import PCMCache, PCMMixerSource, convert_and_normalize_to_pcm
 from .cog import SoundFXCog
 from .store import SoundConfigStore

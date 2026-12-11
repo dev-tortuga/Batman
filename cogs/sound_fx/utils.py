@@ -1,3 +1,5 @@
+"""Constants, emoji/sticker trigger parsers, and Discord message formatters for SoundFX."""
+
 import io
 import re
 from typing import Optional, Sequence
@@ -201,6 +203,7 @@ def _format_sound_list_messages(
 
     raw_chunks = _split_lines_for_messages(lines, first_limit=1800, cont_limit=1800)
 
+    # Move trailing bold section headers to the next chunk so they are not orphaned
     for idx in range(len(raw_chunks) - 1):
         while raw_chunks[idx] and raw_chunks[idx][-1] == "":
             raw_chunks[idx].pop()
